@@ -65,6 +65,23 @@ In this case, we need install php-redis extension:
 sudo apt-get install php-redis 
 ```
 
+# Automatic tests
+
+The same tests check the PHP, the Node.js and the Go version: a page is put into Redis exactly as Magento 2.4.7 and 2.4.8 do it, and then visited.
+GitHub runs them for every change (`.github/workflows/tests.yml`). On your computer, with Redis and PHP:
+
+```
+npm install
+FPC=php npm test
+FPC=node npm test
+go build -o fpc . && FPC=go npm test
+```
+
+# Debugging
+
+`FPC_DEBUG=1` (for nginx: `fastcgi_param FPC_DEBUG 1;`) adds the headers `Fast-Cache`, `FPC-KEY`, `FPC-TIME` and `Redis-Time` to the PHP version.
+The password of Redis is taken from `env.php`; for Node.js and Go it is `REDIS_PASSWORD`.
+
 # NodeJS implementation
 
 ```

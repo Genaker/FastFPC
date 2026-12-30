@@ -1,0 +1,46 @@
+name: Tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tests:
+    name: ${{ matrix.fpc }}${{ matrix.php && format(' {0}', matrix.php) || '' }}${{ matrix.node && format(' {0}', matrix.node) || '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { fpc: php, php: "8.1" }
+          - { fpc: php, php: "8.4" }
+          - { fpc: node, node: "20" }
+          - { fpc: node, node: "24" }
+          - { fpc: go }
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php || '8.4' }}
+          extensions: redis
+          coverage: none
+      - uses: actions/setup-node@v4
+        with: { node-version: "${{ matrix.node || '22' }}" }
+      - uses: actions/setup-go@v5
+        if: matrix.fpc == 'go'
+        with: { go-version-file: go.mod }
+      - run: npm install --no-audit --no-fund
+      - if: matrix.fpc == 'php'
+        run: find . -name "*.php" -not -path "./node_modules/*" -print0 | xargs -0 -n1 php -l
+      - if: matrix.fpc == 'go'
+        run: go vet . && go build -o fpc .
+      - run: npm test
+        env: { FPC: "${{ matrix.fpc }}" }
