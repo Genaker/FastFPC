@@ -18,7 +18,10 @@ class FPC
 {
     public const REDIS_PREFIX = 'zc:k:';
 
-    public $debug = true;
+    /** Parameters of advertisements, the same as in Magento\Framework\App\PageCache\Identifier */
+    public const MARKETING = '_branch_match_id|_bta_[a-z]+|_ga|_gl|_ke|_kx|campid|ceneo_cid|clickId|cof|customid|cx|dclid|dm_i|ef_id|epik|fbclid|gad_source|gbraid|gclid|gclsrc|gdf[a-z]+|hsa_[a-z]+|igshid|mc_[a-z]+|mk[a-z]{3}|msclkid|(?:mtm|matomo)_[a-z]+|pcrid|p(?:iwi)?k_[a-z]+|redirect(?:_log)?_mongo_id|s_kwcid|sb_referer_host|ScCid|siteurl|snrai_[a-z]+|srsltid|tduid|trk_[a-z]+|utm_[a-z]+|wbraid|zanpid';
+
+    public $debug = false;
     public $apcu = false;
 
     // URLs to ignore for caching (e.g., customer, admin, checkout)
@@ -29,7 +32,7 @@ class FPC
         '/checkout'
     ];
 
-    public function __construct(bool $debug = true, bool $apcu = false)
+    public function __construct(bool $debug = false, bool $apcu = false)
     {
         if ($apcu && !function_exists('apcu_enabled')) {
             header('FPC-APCU: APCU extension is not installed');
@@ -83,18 +86,17 @@ class FPC
             return false;
         }
 
-        // Connect to Redis
-        $redisLoc = new \Redis();
-        $redisLoc->pconnect(
-            $config['cache']['frontend']['page_cache']['backend_options']['server'],
-            $config['cache']['frontend']['page_cache']['backend_options']['port'],
-            0,
-            'FPC'
-        );
-
         try {
+            $options = $config['cache']['frontend']['page_cache']['backend_options'];
+            $redisLoc = new \Redis();
+            $redisLoc->pconnect($options['server'], (int) $options['port'], 1.0, 'FPC');
+            if (!empty($options['password'])) {
+                $redisLoc->auth($options['password']);
+            }
+
             $prefix = self::REDIS_PREFIX . @$config['cache']['frontend']['page_cache']['id_prefix'];
-            $cacheKey = $this->getCacheKey($request);
+            $cacheKeys = $this->getCacheKeys($request);
+            $cacheKey = $cacheKeys[0];
             if ($this->debug) header('FPC-KEY: ' . $cacheKey);
 
             // Try APCu first if enabled
@@ -107,10 +109,12 @@ class FPC
 
                 $timeRedisStart = microtime(true);
 
-                $page = $redisLoc->multi(\Redis::PIPELINE)
-                    ->select($config['cache']['frontend']['page_cache']['backend_options']['database'])
-                    ->hget($prefix . strtoupper($cacheKey), 'd')
-                    ->exec()[1];
+                $pipeline = $redisLoc->multi(\Redis::PIPELINE)->select((int) ($options['database'] ?? 0));
+                foreach ($cacheKeys as $key) {
+                    $pipeline->hget($prefix . strtoupper($key), 'd');
+                }
+                $found = array_filter(array_slice($pipeline->exec(), 1), 'is_string');
+                $page = $found ? reset($found) : false;
 
                 $timeRedisEnd = microtime(true);
                 if ($this->debug) header('Redis-Time: ' . ($timeRedisEnd - $timeRedisStart));
@@ -124,6 +128,9 @@ class FPC
                 if ($page === false) return false;
 
                 $page = json_decode($page, true);
+                if (!isset($page['content'])) {
+                    return false;
+                }
                 if ($this->apcu && function_exists('apcu_add')) {
                     apcu_add($cacheKey, $page);
                 }
@@ -136,10 +143,15 @@ class FPC
             $time_end = microtime(true);
             if ($this->debug) header('FPC-TIME: ' . ($time_end - $time_start));
 
+            // Magento keeps the page "404 Not Found" too
+            http_response_code((int) ($page['status_code'] ?? 200));
+
             // Output headers from cache
             if (isset($page['headers']) && is_array($page['headers'])) {
                 foreach ($page['headers'] as $header => $value) {
-                    header($header . ': ' . $value);
+                    foreach ((array) $value as $one) {
+                        header($header . ': ' . $one, false);
+                    }
                 }
             }
 
@@ -156,28 +168,40 @@ class FPC
     // https://github.com/magento/magento2/blob/ba89f12cb331ffe8c9b9cb952ef15eccf762329e/app/code/Magento/PageCache/etc/varnish6.vcl#L121
     // https://github.com/magento/magento2/blob/9544fb243d5848a497d4ea7b88e08609376ac39e/lib/internal/Magento/Framework/App/PageCache/Identifier.php
     /**
-    * Generate a cache key based on request and cookies.
-    */
-    public function getCacheKey(array $request): string
+     * The key of the page, as Magento makes it. New versions (2.4.8) keep the address and the sorted parameters apart, older ones the
+     * whole address. The parameters of an advertisement change nothing, so the page without them is good too.
+     *
+     * @return string[] the best one first
+     */
+    public function getCacheKeys(array $request): array
     {
-        $httpsFlag = $this->HTTPShema($request) === 'https';
-        $getVaryString = $_COOKIE['X-Magento-Vary'] ?? null;
+        $isHttps = $this->HTTPShema($request) === 'https';
+        $vary = $_COOKIE['X-Magento-Vary'] ?? null;
+        $url = $this->getUrl($request);
+        $clean = preg_replace('/&?(?:' . self::MARKETING . ')=[^&]+/', '', $url);
+        [$address, $query] = array_pad(explode('?', $clean, 2), 2, '');
 
         $data = [
-            $httpsFlag, //https://github.com/magento/magento2/blob/2.3/lib/internal/Magento/Framework/HTTP/PhpEnvironment/Request.php#L386
-            $this->getUrl($request),
-            //https://github.com/magento/magento2/blob/ba89f12cb331ffe8c9b9cb952ef15eccf762329e/app/code/Magento/PageCache/etc/varnish6.vcl#L121
-            $getVaryString //$request->getCookieParams('X-Magento-Vary')
-            //?: $this->context->getVaryString()
+            [$isHttps, $address, $this->sortQuery((string) parse_url($url, PHP_URL_QUERY)), $vary],
+            [$isHttps, $address, $this->sortQuery($query), $vary],
+            // https://github.com/magento/magento2/blob/2.4.7/lib/internal/Magento/Framework/App/PageCache/Identifier.php
+            [$isHttps, $clean, $vary],
+            // with "?" left alone after a parameter was taken out
+            [$isHttps, rtrim($clean, '?'), $vary],
         ];
-
-        if (isset($_GET['testFPC']) && $this->debug) {
-            var_dump($data);
-            echo '<h2>Server:</h2>';
-            var_dump($_SERVER);
+        if ($this->debug) {
+            header('HASH-DATA: ' . json_encode($data[0]));
         }
-        @header('HASH-DATA: ' . json_encode($data));
-        return sha1(json_encode($data));
+
+        return array_values(array_unique(array_map(fn ($one) => sha1(json_encode($one)), $data)));
+    }
+
+    private function sortQuery(string $query): string
+    {
+        parse_str($query, $parameters);
+        ksort($parameters);
+
+        return http_build_query($parameters);
     }
 
     /**
@@ -212,8 +236,8 @@ class FPC
     {
         $arch = substr($page, 0, 2);
 
-        if ($arch === 'gz') {
-            return gzuncompress(substr($page, 5));
+        if ($arch === 'gz' || $arch === 'zc') {
+            return @gzuncompress(substr($page, 5));
         } elseif ($arch === '{"') {
             return $page;
         } else {
@@ -239,6 +263,6 @@ class FPC
     }
 }
 
-// Instantiate and run FPC
-$FPC = new FPC();
+// Instantiate and run FPC. FPC_DEBUG=1 (fastcgi_param or an environment variable) adds headers about what it does
+$FPC = new FPC(!empty($_SERVER['FPC_DEBUG'] ?? getenv('FPC_DEBUG')));
 $FPC->fly();

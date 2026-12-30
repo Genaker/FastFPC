@@ -3,9 +3,8 @@ import Redis from "ioredis";
 import NodeCache from "node-cache";
 import dotenv from "dotenv";
 //import { gunzipSync } from "zlib";
-import { gunzip } from "zlib";
+import { unzip } from "zlib";
 import crypto from "crypto";
-import { minify } from "html-minifier-terser";
 
 dotenv.config();
 
@@ -15,7 +14,8 @@ const prefix = corePrefix + (process.env.PREFIX || 'b30_');
 const redis = new Redis({
     host: process.env.REDIS_HOST || "127.0.0.1",
     port: parseInt(process.env.REDIS_PORT) || 6379,
-    db: parseInt(process.env.REDIS_DB) || 11,
+    password: process.env.REDIS_PASSWORD || undefined,
+    db: parseInt(process.env.REDIS_DB ?? 11),
     keyPrefix: prefix // Magento Redis Prefix
 });
 
@@ -53,7 +53,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     try {
-        const cacheKey = getCacheKey(req);
+        const cacheKeys = getCacheKeys(req);
+        const cacheKey = cacheKeys[0];
         if (DEBUG) {
             res.setHeader("FPC-KEY", cacheKey);
             console.log("KEY:" + prefix + cacheKey);
@@ -80,7 +81,7 @@ const server = http.createServer(async (req, res) => {
 
         if (!cachedPage) {
             const redisStartTime = process.hrtime();
-            cachedPage = await getRedisValue(cacheKey, "d");
+            cachedPage = await getRedisValue(cacheKeys, "d");
             const redisEndTime = process.hrtime(redisStartTime);
             const redisTimeMs = (redisEndTime[1] / 1e6).toFixed(2);
             if (DEBUG) res.setHeader("Server-Timing", `redis;dur=${redisTimeMs}`);
@@ -98,7 +99,8 @@ const server = http.createServer(async (req, res) => {
         // Set Cached Headers
         if (cachedPage.headers) {
             for (const [header, value] of Object.entries(cachedPage.headers)) {
-                res.setHeader(header, value);
+                // the length and the encoding are of another body
+                if (!/^(content-length|content-encoding|transfer-encoding|connection)$/i.test(header)) res.setHeader(header, value);
             }
         }
 
@@ -120,7 +122,9 @@ const server = http.createServer(async (req, res) => {
 
         console.log("FPC-TIME:[" + req.url + "]->" + (endTime[1] / 1e6).toFixed(2) + "ms");
 
-        res.writeHead(200, { "Content-Type": "text/html" });
+        if (!res.hasHeader("Content-Type")) res.setHeader("Content-Type", "text/html; charset=UTF-8");
+        // Magento keeps the page "404 Not Found" too
+        res.writeHead(Number(cachedPage.status_code) || 200);
 
         if (USE_STALE && cacheInfo !== null && cacheInfo.stale) {
             (async () => {
@@ -129,7 +133,7 @@ const server = http.createServer(async (req, res) => {
                     const newContent = await fetchOriginalData(req, {'Refresh': '1'});
                     if (newContent) {
                         let oldCache = cache.get(cacheKey);
-                        let newCache = await getRedisValue(cacheKey, "d");
+                        let newCache = await getRedisValue(cacheKeys, "d");
                         if (oldCache && newCache) {
                             // Update the cache with new data
                             console.log('SET new data');
@@ -159,11 +163,41 @@ function isCached(req) {
     return !IGNORED_URLS.some(url => req.url.startsWith(url));
 }
 
-// Generate Cache Key (Same as Magento)
-function getCacheKey(req) {
-    const httpsFlag = req.headers["x-forwarded-proto"] === "https" || HTTPS;
-    const varyString = req.headers["cookie"]?.includes("X-Magento-Vary") || null;
-    return hashData([httpsFlag, getUrl(req), varyString]);
+// Parameters of advertisements, the same as in Magento\Framework\App\PageCache\Identifier
+const MARKETING = /&?(?:_branch_match_id|_bta_[a-z]+|_ga|_gl|_ke|_kx|campid|ceneo_cid|clickId|cof|customid|cx|dclid|dm_i|ef_id|epik|fbclid|gad_source|gbraid|gclid|gclsrc|gdf[a-z]+|hsa_[a-z]+|igshid|mc_[a-z]+|mk[a-z]{3}|msclkid|(?:mtm|matomo)_[a-z]+|pcrid|p(?:iwi)?k_[a-z]+|redirect(?:_log)?_mongo_id|s_kwcid|sb_referer_host|ScCid|siteurl|snrai_[a-z]+|srsltid|tduid|trk_[a-z]+|utm_[a-z]+|wbraid|zanpid)=[^&]+/g;
+
+// The keys of the page as Magento makes them, the best one first. New versions (2.4.8) keep the address and the sorted parameters
+// apart, older ones the whole address. The parameters of an advertisement change nothing, so the page without them is good too.
+function getCacheKeys(req) {
+    const isHttps = req.headers["x-forwarded-proto"] === "https" || HTTPS;
+    const vary = getCookie(req, "X-Magento-Vary");
+    const url = getUrl(req);
+    const clean = url.replace(MARKETING, "");
+    const [address, query = ""] = split(clean);
+    const sorted = [sortQuery(split(url)[1] || ""), sortQuery(query)].filter(one => one !== null);
+    return [...new Set([
+        ...sorted.map(one => hashData([isHttps, address, one, vary])),
+        hashData([isHttps, clean, vary]),
+        hashData([isHttps, clean.replace(/\?$/, ""), vary]),
+    ])];
+}
+
+function split(url) {
+    const place = url.indexOf("?");
+    return place < 0 ? [url] : [url.slice(0, place), url.slice(place + 1)];
+}
+
+// ksort() and http_build_query() of PHP; null for a list such as a[]=1, that page comes from Magento
+function sortQuery(query) {
+    const found = new Map(new URLSearchParams(query));
+    if ([...found.keys()].some(name => /[\[\]. ]|^\d+$/.test(name))) return null;
+    const encode = text => encodeURIComponent(text).replace(/[!'()*~]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase()).replace(/%20/g, "+");
+    return [...found.keys()].sort((a, b) => (a < b ? -1 : 1)).map(name => `${encode(name)}=${encode(found.get(name))}`).join("&");
+}
+
+function getCookie(req, name) {
+    const found = (req.headers.cookie || "").split(/;\s*/).find(one => one.startsWith(name + "="));
+    return found ? decodeURIComponent(found.slice(name.length + 1)) : null;
 }
 
 // Get Full Request URL
@@ -182,11 +216,6 @@ function getUrl(req) {
         console.log(JSON.stringify(url));
     }
     return url;
-}
-
-// Gzip Decompression for Cached Content
-async function uncompress(page) {
-    return await decompressGzippedBase64(page);
 }
 
 // Generate SHA1 Hash for Cache Keys
@@ -209,19 +238,18 @@ function sendNotFound(res) {
     res.end(JSON.stringify({ error: "Not Cached" }));
 }
 
-async function getRedisValue(key, field = "d") {
+async function getRedisValue(keys, field = "d") {
     try {
-        let value = await redis.hget(key, field); // Use HGET instead of HGETALL
-        console.log("HGET:", Boolean(value));
-        if (!value) {
-            return false;
-        }
-
-        value = await uncompress(value);
-        value = JSON.parse(value);
-        return value;
+        // all with one request; as bytes, because a compressed page is no text
+        const pipeline = redis.pipeline();
+        keys.forEach(key => pipeline.hgetBuffer(key, field));
+        const found = (await pipeline.exec()).map(([error, value]) => error ? null : value).find(Boolean);
+        console.log("HGET:", Boolean(found));
+        const page = found ? JSON.parse(await uncompress(found)) : null;
+        return typeof page?.content === "string" ? page : false;
     } catch (err) {
         console.error("Redis Error:", err);
+        return false;
     }
 }
 
@@ -233,27 +261,19 @@ function getEnvBoolean(key, defaultValue) {
             : defaultValue;
 };
 
-function decompressGzippedBase64(page) {
+// Magento writes "gz:" and two bytes more before what gzcompress() has made
+function uncompress(page) {
     return new Promise((resolve, reject) => {
-        // For now we are just supporting GZip 
-        if (!page.startsWith("gz")) {
-            return resolve(page); // Return original if not gzipped
+        if (!/^(gz|zc)$/.test(page.subarray(0, 2).toString("latin1"))) {
+            return resolve(page.toString());
         }
-
-        const buffer = Buffer.from(page, "base64");
-        console.log("REDIS-GZIPed");
-
-        gunzip(buffer, (err, decompressed) => {
-            if (err) {
-                reject(err);
-            } else {
-                resolve(decompressed.toString());
-            }
-        });
+        unzip(page.subarray(5), (err, text) => err ? reject(err) : resolve(text.toString()));
     });
 }
 
 async function minifyHTML(htmlContent) {
+    // only who wants it needs this package
+    const { minify } = await import("html-minifier-terser");
     return await minify(htmlContent, {
         collapseWhitespace: true,  // Remove unnecessary spaces
         removeComments: true,      // Remove HTML comments

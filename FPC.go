@@ -1,20 +1,24 @@
 package main
 
 import (
+    "bytes"
     "compress/gzip"
-    "crypto/md5"
-    "encoding/hex"
-    _ "encoding/json"
+    "compress/zlib"
+    "crypto/sha1"
     "encoding/json"
     "fmt"
     "io"
     "log"
     "net/http"
     "net/http/pprof"
+    "net/url"
     "os"
     "path/filepath"
+    "regexp"
     "runtime"
     "runtime/trace"
+    "sort"
+    "strconv"
     "strings"
     "sync"
     "time"
@@ -74,8 +78,9 @@ type CacheConfig struct {
 
 type CacheEntry struct {
     Content  string            `json:"content"`
-    Headers  map[string]string `json:"headers"`
-    Expired  bool             `json:"expired"`
+    Headers  http.Header `json:"headers"`
+    Status   int         `json:"status"`
+    Expired  bool        `json:"expired"`
 }
 
 // init initializes the FPC service with Redis and local cache configuration
@@ -91,7 +96,7 @@ func init() {
     rdb = redis.NewClient(&redis.Options{
         Addr:     fmt.Sprintf("%s:%s", config.RedisHost, config.RedisPort),
         DB:       config.RedisDB,
-        Password: "",
+        Password: getEnv("REDIS_PASSWORD", ""),
     })
 
     // Test Redis connection
@@ -148,6 +153,8 @@ var httpClient = &http.Client{
         MaxIdleConnsPerHost: 10,
     },
     Timeout: time.Second * 30,
+    // a redirect is for the browser
+    CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
 func main() {
@@ -281,7 +288,7 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
         }
 
         // Forward request to backend server
-        entry, err := proxyRequest(w, r)
+        entry, err := proxyRequest(r)
         if err != nil {
             errorLog("Proxy error: %v\n", err)
             w.WriteHeader(http.StatusBadGateway)
@@ -292,12 +299,13 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
         w.Header().Set("X-Proxy-Time", fmt.Sprintf("%.2fms", time.Since(requestStart).Seconds()*1000))
 
         // Serve the proxied content directly without caching
-        serveContent(w, *entry, startTime)
+        serveContent(w, *entry, startTime, "FALSE")
         return
     }
 
     // Pass config to functions that need it
-    cacheKey := getCacheKeyWithConfig(r, config)
+    cacheKeys := getCacheKeys(r, config)
+    cacheKey := cacheKeys[0]
     if config.Debug {
         debugLog("\n🔑 Cache Key: %s\n", cacheKey)
         debugLog("📍 URL: %s\n", getUrl(r))
@@ -319,14 +327,15 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
 
             // Async refresh for stale content
             if cacheEntry.Expired {
+                refresh := r.Clone(context.Background())
                 go func() {
-                    if entry, err := proxyRequest(w, r); err == nil {
+                    if entry, err := proxyRequest(refresh); err == nil && isForEverybody(refresh, entry) {
                         localCache.Set(cacheKey, *entry, config.CacheTTL)
                     }
                 }()
             }
 
-            serveContent(w, cacheEntry, startTime)
+            serveContent(w, cacheEntry, startTime, "HIT")
             return
         } else if config.Debug {
             warnLog("❌ Cache MISS (Local)\n")
@@ -336,29 +345,15 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
     // Try Redis if available
     if rdb != nil {
         redisStart := time.Now()
-        content, err := rdb.Get(ctx, cacheKey).Bytes()
-        if err == nil {
+        if entry := getFromRedis(cacheKeys); entry != nil {
             if config.Debug {
                 infoLog("✅ Cache HIT (Redis) in %.2fms\n", time.Since(redisStart).Seconds()*1000)
             }
-            reader, _ := gzip.NewReader(strings.NewReader(string(content)))
-            if reader != nil {
-                defer reader.Close()
-                if decompressed, err := io.ReadAll(reader); err == nil {
-                    entry := CacheEntry{
-                        Content: string(decompressed),
-                        Headers: map[string]string{
-                            "Content-Type": "text/html; charset=UTF-8",
-                        },
-                        Expired: false,
-                    }
-                    if config.UseCache {
-                        localCache.Set(cacheKey, entry, config.CacheTTL)
-                    }
-                    serveContent(w, entry, startTime)
-                    return
-                }
+            if config.UseCache {
+                localCache.Set(cacheKey, *entry, config.CacheTTL)
             }
+            serveContent(w, *entry, startTime, "HIT")
+            return
         } else if config.Debug {
             warnLog("❌ Cache MISS (Redis)\n")
         }
@@ -369,7 +364,7 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
         errorLog("❌ Cache MISS (All) - Proxying to backend\n")
     }
     proxyStart := time.Now()
-    entry, err := proxyRequest(w, r)
+    entry, err := proxyRequest(r)
     if err != nil {
         errorLog("Proxy error: %v\n", err)
         w.WriteHeader(http.StatusBadGateway)
@@ -378,30 +373,31 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
     w.Header().Set("X-Proxy-Time", fmt.Sprintf("%.2fms", time.Since(proxyStart).Seconds()*1000))
 
     // Store in local cache
-    if config.UseCache {
+    if config.UseCache && isForEverybody(r, entry) {
         localCache.Set(cacheKey, *entry, config.CacheTTL)
     }
 
-    serveContent(w, *entry, startTime)
+    serveContent(w, *entry, startTime, "MISS")
 }
 
 // proxyRequest forwards requests to backend server and handles gzip compression
-func proxyRequest(w http.ResponseWriter, r *http.Request) (*CacheEntry, error) {
+func proxyRequest(r *http.Request) (*CacheEntry, error) {
     config := loadConfig()
     scheme := "http"
     if config.UseHTTPS {
         scheme = "https"
     }
-    backendURL := fmt.Sprintf("%s://%s%s", scheme, config.Host, r.URL.Path)
+    backendURL := fmt.Sprintf("%s://%s%s", scheme, config.Host, r.URL.RequestURI())
     
     // Create new request
-    proxyReq, err := http.NewRequest(r.Method, backendURL, nil)
+    proxyReq, err := http.NewRequest(r.Method, backendURL, r.Body)
     if err != nil {
         return nil, err
     }
 
     // Copy original headers
-    proxyReq.Header = r.Header
+    proxyReq.Header = r.Header.Clone()
+    proxyReq.ContentLength = r.ContentLength
     // Add Accept-Encoding header to handle gzip
     proxyReq.Header.Set("Accept-Encoding", "gzip")
 
@@ -413,8 +409,6 @@ func proxyRequest(w http.ResponseWriter, r *http.Request) (*CacheEntry, error) {
     defer resp.Body.Close()
 
     var reader io.ReadCloser = resp.Body
-    var isGzipped bool
-
     // Check if response is gzipped
     if resp.Header.Get("Content-Encoding") == "gzip" {
         reader, err = gzip.NewReader(resp.Body)
@@ -422,7 +416,6 @@ func proxyRequest(w http.ResponseWriter, r *http.Request) (*CacheEntry, error) {
             return nil, err
         }
         defer reader.Close()
-        isGzipped = true
     }
 
     // Read body
@@ -438,29 +431,26 @@ func proxyRequest(w http.ResponseWriter, r *http.Request) (*CacheEntry, error) {
     // Create cache entry
     entry := &CacheEntry{
         Content: string(body),
-        Headers: map[string]string{
-            "Content-Type": resp.Header.Get("Content-Type"),
-        },
+        Headers: resp.Header.Clone(),
+        Status:  resp.StatusCode,
         Expired: false,
     }
-
-    // Don't store gzip header in cache
-    if isGzipped {
-        delete(entry.Headers, "Content-Encoding")
-    }
+    dropBodyHeaders(entry.Headers)
 
     return entry, nil
 }
 
 // serveContent writes cache entry content to HTTP response with headers
-func serveContent(w http.ResponseWriter, entry CacheEntry, startTime time.Time) {
+func serveContent(w http.ResponseWriter, entry CacheEntry, startTime time.Time, state string) {
     // Set cached headers
-    for key, value := range entry.Headers {
-        w.Header().Set(key, value)
+    for key, values := range entry.Headers {
+        w.Header()[key] = values
     }
 
-    w.Header().Set("Content-Type", "text/html; charset=UTF-8")
-    w.Header().Set("Fast-Cache", "HIT")
+    if w.Header().Get("Content-Type") == "" {
+        w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+    }
+    w.Header().Set("Fast-Cache", state)
     w.Header().Set("Fast-Cache-Time", fmt.Sprintf("%.2fms", time.Since(startTime).Seconds()*1000))
     w.Header().Set("Fast-Cache-Length", fmt.Sprintf("%d", len(entry.Content)))
 
@@ -484,82 +474,164 @@ func serveContent(w http.ResponseWriter, entry CacheEntry, startTime time.Time) 
         content = strings.Replace(content, "</body>", debugInfo+"</body>", 1)
     }
 
+    if entry.Status != 0 {
+        w.WriteHeader(entry.Status)
+    }
     // Write content with debug info
     w.Write([]byte(content))
 }
 
-// getCacheKey generates cache key using Magento's logic
-func getCacheKey(r *http.Request) string {
-    config := loadConfig()  // Get config instance
+// Parameters of advertisements, the same as in Magento\Framework\App\PageCache\Identifier
+var marketing = regexp.MustCompile(`&?(?:_branch_match_id|_bta_[a-z]+|_ga|_gl|_ke|_kx|campid|ceneo_cid|clickId|cof|customid|cx|dclid|dm_i|ef_id|epik|fbclid|gad_source|gbraid|gclid|gclsrc|gdf[a-z]+|hsa_[a-z]+|igshid|mc_[a-z]+|mk[a-z]{3}|msclkid|(?:mtm|matomo)_[a-z]+|pcrid|p(?:iwi)?k_[a-z]+|redirect(?:_log)?_mongo_id|s_kwcid|sb_referer_host|ScCid|siteurl|snrai_[a-z]+|srsltid|tduid|trk_[a-z]+|utm_[a-z]+|wbraid|zanpid)=[^&]+`)
 
-    // Check HTTPS flag
-    httpsFlag := r.Header.Get("X-Forwarded-Proto") == "https" || config.UseHTTPS
-
-    // Get URL with scheme and host
-    url := getUrl(r)
-
-    // Check for Magento vary cookie
-    var varyString interface{}
-    cookie, err := r.Cookie("X-Magento-Vary")
-    if err == nil {
-        varyString = cookie.Value
+// getCacheKeys makes the keys of the page as Magento makes them, the best one first. New versions (2.4.8) keep the address and the
+// sorted parameters apart, older ones the whole address. The parameters of an advertisement change nothing, so the page without
+// them is good too.
+func getCacheKeys(r *http.Request, config *CacheConfig) []string {
+    isHTTPS := r.Header.Get("X-Forwarded-Proto") == "https" || config.UseHTTPS
+    var vary interface{}
+    if cookie, err := r.Cookie("X-Magento-Vary"); err == nil {
+        vary = cookie.Value
+        if value, err := url.QueryUnescape(cookie.Value); err == nil {
+            vary = value
+        }
     }
 
-    // Create cache key array similar to Magento
-    keyData := []interface{}{
-        httpsFlag,
-        url,
-        varyString,
+    whole := getUrl(r)
+    clean := marketing.ReplaceAllString(whole, "")
+    address, query, _ := strings.Cut(clean, "?")
+    _, original, _ := strings.Cut(whole, "?")
+
+    var data [][]interface{}
+    for _, one := range []string{original, query} {
+        if sorted, ok := sortQuery(one); ok {
+            data = append(data, []interface{}{isHTTPS, address, sorted, vary})
+        }
     }
+    data = append(data, []interface{}{isHTTPS, clean, vary}, []interface{}{isHTTPS, strings.TrimSuffix(clean, "?"), vary})
 
-    // Generate JSON string and hash it
-    jsonBytes, _ := json.Marshal(keyData)
-    jsonStr := strings.Replace(string(jsonBytes), "/", "\\/", -1)
-
-    if config.Debug {
-        log.Printf("HASH-DATA: %s", jsonStr)
+    var keys []string
+    known := map[string]bool{}
+    for _, one := range data {
+        if key := hashData(one, config); !known[key] {
+            known[key] = true
+            keys = append(keys, key)
+        }
     }
-
-    // Create SHA1 hash
-    h := md5.New()
-    h.Write([]byte(jsonStr))
-    return strings.ToUpper(hex.EncodeToString(h.Sum(nil)))
+    return keys
 }
 
-// getCacheKeyWithConfig generates cache key using Magento's logic with provided config
-func getCacheKeyWithConfig(r *http.Request, config *CacheConfig) string {
-    // Check HTTPS flag
-    httpsFlag := r.Header.Get("X-Forwarded-Proto") == "https" || config.UseHTTPS
-
-    // Get URL with scheme and host
-    url := getUrl(r)
-
-    // Check for Magento vary cookie
-    var varyString interface{}
-    cookie, err := r.Cookie("X-Magento-Vary")
-    if err == nil {
-        varyString = cookie.Value
-    }
-
-    // Create cache key array similar to Magento
-    keyData := []interface{}{
-        httpsFlag,
-        url,
-        varyString,
-    }
-
-    // Generate JSON string and hash it
-    jsonBytes, _ := json.Marshal(keyData)
-    jsonStr := strings.Replace(string(jsonBytes), "/", "\\/", -1)
-
+// hashData is sha1(json_encode($data)) of PHP
+func hashData(data []interface{}, config *CacheConfig) string {
+    var buffer bytes.Buffer
+    encoder := json.NewEncoder(&buffer)
+    encoder.SetEscapeHTML(false)
+    encoder.Encode(data)
+    jsonStr := strings.ReplaceAll(strings.TrimSpace(buffer.String()), "/", "\\/")
     if config.Debug {
         log.Printf("HASH-DATA: %s", jsonStr)
     }
+    return fmt.Sprintf("%X", sha1.Sum([]byte(jsonStr)))
+}
 
-    // Create SHA1 hash
-    h := md5.New()
-    h.Write([]byte(jsonStr))
-    return strings.ToUpper(hex.EncodeToString(h.Sum(nil)))
+var notSimple = regexp.MustCompile(`[\[\]. ]|^\d+$`)
+
+// sortQuery is ksort() and http_build_query() of PHP; false for a list such as a[]=1, that page comes from Magento
+func sortQuery(query string) (string, bool) {
+    values, err := url.ParseQuery(query)
+    if err != nil {
+        return "", false
+    }
+    var names []string
+    for name := range values {
+        if notSimple.MatchString(name) {
+            return "", false
+        }
+        names = append(names, name)
+    }
+    sort.Strings(names)
+    for i, name := range names {
+        all := values[name]
+        names[i] = encode(name) + "=" + encode(all[len(all)-1])
+    }
+    return strings.Join(names, "&"), true
+}
+
+// encode is urlencode() of PHP, which also writes "~" as a code
+func encode(text string) string {
+    return strings.ReplaceAll(url.QueryEscape(text), "~", "%7E")
+}
+
+// getFromRedis asks for all keys with one request
+func getFromRedis(keys []string) *CacheEntry {
+    pipeline := rdb.Pipeline()
+    var answers []*redis.StringCmd
+    for _, key := range keys {
+        answers = append(answers, pipeline.HGet(ctx, prefix+key, "d"))
+    }
+    pipeline.Exec(ctx)
+    for _, answer := range answers {
+        if value, err := answer.Bytes(); err == nil {
+            if entry := readPage(value); entry != nil {
+                return entry
+            }
+        }
+    }
+    return nil
+}
+
+// readPage reads what Magento has saved: JSON, or "gz:" and two bytes more before what gzcompress() has made
+func readPage(value []byte) *CacheEntry {
+    if len(value) > 5 && (string(value[:2]) == "gz" || string(value[:2]) == "zc") {
+        reader, err := zlib.NewReader(bytes.NewReader(value[5:]))
+        if err != nil {
+            return nil
+        }
+        defer reader.Close()
+        if value, err = io.ReadAll(reader); err != nil {
+            return nil
+        }
+    }
+    var page struct {
+        Content *string         `json:"content"`
+        Status  json.Number     `json:"status_code"`
+        Headers json.RawMessage `json:"headers"`
+    }
+    if json.Unmarshal(value, &page) != nil || page.Content == nil {
+        return nil
+    }
+    entry := &CacheEntry{Content: *page.Content, Headers: http.Header{}, Status: http.StatusOK}
+    if status, err := strconv.Atoi(page.Status.String()); err == nil && status > 0 {
+        entry.Status = status
+    }
+    // without headers PHP writes [] and not {}
+    var headers map[string]interface{}
+    json.Unmarshal(page.Headers, &headers)
+    for name, value := range headers {
+        if list, ok := value.([]interface{}); ok {
+            for _, one := range list {
+                entry.Headers.Add(name, fmt.Sprint(one))
+            }
+        } else {
+            entry.Headers.Set(name, fmt.Sprint(value))
+        }
+    }
+    dropBodyHeaders(entry.Headers)
+    return entry
+}
+
+// dropBodyHeaders takes out what is about the body as it was sent before
+func dropBodyHeaders(headers http.Header) {
+    for _, name := range []string{"Content-Length", "Content-Encoding", "Transfer-Encoding", "Connection"} {
+        headers.Del(name)
+    }
+}
+
+// isForEverybody tells whether an answer of Magento may be kept in the memory: a page of a visitor with a session has his name,
+// his cart or his orders in it
+func isForEverybody(r *http.Request, entry *CacheEntry) bool {
+    _, err := r.Cookie("PHPSESSID")
+    return err != nil && entry.Status == http.StatusOK && len(entry.Headers["Set-Cookie"]) == 0
 }
 
 // getUrl constructs full URL with scheme and host
@@ -576,11 +648,11 @@ func getUrl(r *http.Request) string {
         host = config.Host
     }
 
-    url := fmt.Sprintf("%s://%s%s", scheme, host, r.URL.Path)
+    address := fmt.Sprintf("%s://%s%s", scheme, host, r.URL.RequestURI())
     if config.Debug {
-        log.Printf("URL: %s", url)
+        log.Printf("URL: %s", address)
     }
-    return url
+    return address
 }
 
 // isCacheable determines if request should be cached based on method and path
@@ -659,7 +731,7 @@ func getEnvBool(key string, defaultValue bool) bool {
 // getEnvInt converts environment variable to integer with default fallback
 func getEnvInt(key string, defaultValue int) int {
     if value := os.Getenv(key); value != "" {
-        if i, err := fmt.Sscanf(value, "%d"); err == nil {
+        if i, err := strconv.Atoi(value); err == nil {
             return i
         }
     }
@@ -695,7 +767,11 @@ func handleSecuredCacheList(w http.ResponseWriter, r *http.Request) {
     var cacheKeys []CacheKeyInfo
 
     // Get items from local cache
-    for k, item := range localCache.Items() {
+    var items map[string]cache.Item
+    if localCache != nil {
+        items = localCache.Items()
+    }
+    for k, item := range items {
         if entry, ok := item.Object.(CacheEntry); ok {
             cacheKeys = append(cacheKeys, CacheKeyInfo{
                 Key:       k,
