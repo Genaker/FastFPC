@@ -2,7 +2,13 @@
 this extension requires Redis Magento Builtin cache enabled and  php_redis php extension installed.
 The **phpredis** extension provides a native PHP API for communicating with the Redis key-value store. 
 
-*Tested With: 2.4.7 Magento version*
+*Works with the keys and the Redis entries of Magento 2.4.4 - 2.4.9.*
+
+In Magento choose Stores > Configuration > Advanced > System > Full Page Cache > **Built-in Cache** (with Varnish Magento puts no pages into Redis) and keep the page cache in Redis.
+In 2.4.9 the name of the backend in `env.php` is `redis`.
+
+Not supported: themes that are chosen by the browser (Content > Design > Configuration > User Agent Rules).
+
 ```
 #RHEL / CentOS
 #Installation of the php-pecl-redis package, from the EPEL repository:
@@ -67,7 +73,7 @@ sudo apt-get install php-redis
 
 # Automatic tests
 
-The same tests check the PHP, the Node.js and the Go version: a page is put into Redis exactly as Magento 2.4.7 and 2.4.8 do it, and then visited.
+The same tests check the PHP, the Node.js and the Go version: a page is put into Redis exactly as Magento 2.4.4 - 2.4.9 do it, and then visited.
 GitHub runs them for every change (`.github/workflows/tests.yml`). On your computer, with Redis and PHP:
 
 ```
@@ -81,6 +87,8 @@ go build -o fpc . && FPC=go npm test
 
 `FPC_DEBUG=1` (for nginx: `fastcgi_param FPC_DEBUG 1;`) adds the headers `Fast-Cache`, `FPC-KEY`, `FPC-TIME` and `Redis-Time` to the PHP version.
 The password of Redis is taken from `env.php`; for Node.js and Go it is `REDIS_PASSWORD`.
+When nginx sets `MAGE_RUN_TYPE` and `MAGE_RUN_CODE`, give Node.js and Go the same values in the environment, one program for one store.
+The list of the pages in the memory of Go (`/cache/list`) is open only with a `SECRET_KEY` of your own; the profiler starts with `ENABLE_PROFILE=true` and listens only on this computer.
 
 # NodeJS implementation
 

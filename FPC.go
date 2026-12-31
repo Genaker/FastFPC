@@ -136,9 +136,9 @@ func loadConfig() *CacheConfig {
             UseCache:    getEnvBool("USE_CACHE", false),
             UseStale:    getEnvBool("USE_STALE", true),
             StaleExpiry: time.Duration(getEnvInt("STALE_TTL", 432000)) * time.Second, // 5 days = 432000 seconds
-            EnableProfile: getEnvBool("ENABLE_PROFILE", true),
+            EnableProfile: getEnvBool("ENABLE_PROFILE", false),
             ProfilePort:  getEnv("PROFILE_PORT", "6060"),
-            SecretKey:    getEnv("SECRET_KEY", "changeme"),
+            SecretKey:    getEnv("SECRET_KEY", ""),
         }
     })
     return cachedConfig
@@ -161,10 +161,8 @@ func main() {
     port := getEnv("PORT", "8080")
     config := loadConfig()
 
-	if (false == config.EnableProfile) {
     // Initialize profiler if enabled
     initProfiler(config)
-	}
 
     // Register HTTP handler
     http.HandleFunc("/", handleRequest)
@@ -246,7 +244,7 @@ func initProfiler(config *CacheConfig) {
     // Start profiler server
     go func() {
         infoLog("Profiler running on port %s\n", config.ProfilePort)
-        if err := http.ListenAndServe(":"+config.ProfilePort, mux); err != nil {
+        if err := http.ListenAndServe("127.0.0.1:"+config.ProfilePort, mux); err != nil {
             errorLog("Profiler error: %v\n", err)
         }
     }()
@@ -484,7 +482,7 @@ func serveContent(w http.ResponseWriter, entry CacheEntry, startTime time.Time, 
 // Parameters of advertisements, the same as in Magento\Framework\App\PageCache\Identifier
 var marketing = regexp.MustCompile(`&?(?:_branch_match_id|_bta_[a-z]+|_ga|_gl|_ke|_kx|campid|ceneo_cid|clickId|cof|customid|cx|dclid|dm_i|ef_id|epik|fbclid|gad_source|gbraid|gclid|gclsrc|gdf[a-z]+|hsa_[a-z]+|igshid|mc_[a-z]+|mk[a-z]{3}|msclkid|(?:mtm|matomo)_[a-z]+|pcrid|p(?:iwi)?k_[a-z]+|redirect(?:_log)?_mongo_id|s_kwcid|sb_referer_host|ScCid|siteurl|snrai_[a-z]+|srsltid|tduid|trk_[a-z]+|utm_[a-z]+|wbraid|zanpid)=[^&]+`)
 
-// getCacheKeys makes the keys of the page as Magento makes them, the best one first. New versions (2.4.8) keep the address and the
+// getCacheKeys makes the keys of the page as Magento makes them, the best one first. New versions (2.4.9) keep the address and the
 // sorted parameters apart, older ones the whole address. The parameters of an advertisement change nothing, so the page without
 // them is good too.
 func getCacheKeys(r *http.Request, config *CacheConfig) []string {
@@ -512,22 +510,61 @@ func getCacheKeys(r *http.Request, config *CacheConfig) []string {
 
     var keys []string
     known := map[string]bool{}
-    for _, one := range data {
-        if key := hashData(one, config); !known[key] {
+    add := func(key string) {
+        if !known[key] {
             known[key] = true
             keys = append(keys, key)
         }
     }
+    // a program for one store of many: the same values as nginx gives to PHP
+    var names, values []string
+    store := ""
+    for _, name := range []string{"MAGE_RUN_TYPE", "MAGE_RUN_CODE"} {
+        if value := getEnv(name, ""); value != "" {
+            names, values = append(names, name), append(values, value)
+            store += name + "=" + value + "|"
+        }
+    }
+    store = notInID.ReplaceAllString(strings.ReplaceAll(strings.ToUpper(store), ".", "__"), "_")
+    for _, one := range data {
+        if store != "" {
+            // since 2.4.8 the store is also in what is hashed
+            add(store + hashStore(one, names, values, config))
+        }
+        add(store + hashData(one, config))
+    }
     return keys
 }
 
-// hashData is sha1(json_encode($data)) of PHP
-func hashData(data []interface{}, config *CacheConfig) string {
+var notInID = regexp.MustCompile(`[^A-Z0-9_]`)
+
+// hashStore is sha1(json_encode([...$data, 'MAGE_RUN_TYPE' => 'store'])) of PHP: such a list is an object with numbers
+func hashStore(data []interface{}, names []string, values []string, config *CacheConfig) string {
+    var parts []string
+    for i, one := range data {
+        parts = append(parts, fmt.Sprintf("\"%d\":%s", i, toJSON(one)))
+    }
+    for i, name := range names {
+        parts = append(parts, toJSON(name)+":"+toJSON(values[i]))
+    }
+    return hashText("{"+strings.Join(parts, ",")+"}", config)
+}
+
+// toJSON writes as json_encode() of PHP does
+func toJSON(data interface{}) string {
     var buffer bytes.Buffer
     encoder := json.NewEncoder(&buffer)
     encoder.SetEscapeHTML(false)
     encoder.Encode(data)
-    jsonStr := strings.ReplaceAll(strings.TrimSpace(buffer.String()), "/", "\\/")
+    return strings.ReplaceAll(strings.TrimSpace(buffer.String()), "/", "\\/")
+}
+
+// hashData is sha1(json_encode($data)) of PHP
+func hashData(data []interface{}, config *CacheConfig) string {
+    return hashText(toJSON(data), config)
+}
+
+func hashText(jsonStr string, config *CacheConfig) string {
     if config.Debug {
         log.Printf("HASH-DATA: %s", jsonStr)
     }
@@ -567,7 +604,8 @@ func getFromRedis(keys []string) *CacheEntry {
     pipeline := rdb.Pipeline()
     var answers []*redis.StringCmd
     for _, key := range keys {
-        answers = append(answers, pipeline.HGet(ctx, prefix+key, "d"))
+        // Magento before 2.4.9, and since then
+        answers = append(answers, pipeline.HGet(ctx, prefix+key, "d"), pipeline.Get(ctx, loadConfig().Prefix+":"+key))
     }
     pipeline.Exec(ctx)
     for _, answer := range answers {
@@ -580,8 +618,38 @@ func getFromRedis(keys []string) *CacheEntry {
     return nil
 }
 
+var serialized = regexp.MustCompile(`^a:\d+:\{s:4:"data";s:(\d+):"`)
+
+// takeData gives the page out of an array of PHP, which Magento 2.4.9 makes with serialize() or igbinary; the page is first in it
+func takeData(value []byte) []byte {
+    if found := serialized.FindSubmatch(value[:min(len(value), 60)]); found != nil {
+        length, _ := strconv.Atoi(string(found[1]))
+        if start := len(found[0]); start+length <= len(value) {
+            return value[start : start+length]
+        }
+        return nil
+    }
+    if len(value) > 17 && bytes.HasPrefix(value, []byte{0, 0, 0, 2}) && string(value[6:12]) == "\x11\x04data" {
+        if size := map[byte]int{0x11: 1, 0x12: 2, 0x13: 4}[value[12]]; size > 0 {
+            length := 0
+            for _, one := range value[13 : 13+size] {
+                length = length<<8 + int(one)
+            }
+            if start := 13 + size; start+length <= len(value) {
+                return value[start : start+length]
+            }
+        }
+    }
+    return value
+}
+
 // readPage reads what Magento has saved: JSON, or "gz:" and two bytes more before what gzcompress() has made
 func readPage(value []byte) *CacheEntry {
+    value = takeData(value)
+    if packed := bytes.TrimPrefix(value, []byte("CACHE_COMPRESSION")); len(packed) < len(value) {
+        // as below, with what Magento 2.4.9 writes before it
+        value = append([]byte("gz:  "), packed...)
+    }
     if len(value) > 5 && (string(value[:2]) == "gz" || string(value[:2]) == "zc") {
         reader, err := zlib.NewReader(bytes.NewReader(value[5:]))
         if err != nil {
@@ -757,7 +825,8 @@ func handleSecuredCacheList(w http.ResponseWriter, r *http.Request) {
         secretKey = r.URL.Query().Get("key")
     }
 
-    if secretKey != config.SecretKey {
+    // without a key of your own the list is closed
+    if config.SecretKey == "" || config.SecretKey == "changeme" || config.SecretKey == "secret" || secretKey != config.SecretKey {
         w.WriteHeader(http.StatusUnauthorized)
         errorLog("Unauthorized cache list access attempt\n")
         return
