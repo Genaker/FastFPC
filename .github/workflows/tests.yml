@@ -30,7 +30,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php || '8.4' }}
-          extensions: redis
+          extensions: redis, igbinary
           coverage: none
       - uses: actions/setup-node@v4
         with: { node-version: "${{ matrix.node || '22' }}" }

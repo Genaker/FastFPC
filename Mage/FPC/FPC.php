@@ -18,6 +18,9 @@ class FPC
 {
     public const REDIS_PREFIX = 'zc:k:';
 
+    /** What Magento 2.4.9 writes before a compressed page */
+    public const COMPRESSED = 'CACHE_COMPRESSION';
+
     /** Parameters of advertisements, the same as in Magento\Framework\App\PageCache\Identifier */
     public const MARKETING = '_branch_match_id|_bta_[a-z]+|_ga|_gl|_ke|_kx|campid|ceneo_cid|clickId|cof|customid|cx|dclid|dm_i|ef_id|epik|fbclid|gad_source|gbraid|gclid|gclsrc|gdf[a-z]+|hsa_[a-z]+|igshid|mc_[a-z]+|mk[a-z]{3}|msclkid|(?:mtm|matomo)_[a-z]+|pcrid|p(?:iwi)?k_[a-z]+|redirect(?:_log)?_mongo_id|s_kwcid|sb_referer_host|ScCid|siteurl|snrai_[a-z]+|srsltid|tduid|trk_[a-z]+|utm_[a-z]+|wbraid|zanpid';
 
@@ -60,7 +63,7 @@ class FPC
         // We are usin native PHP Redis we are not using Magento Framework
         // if you don't have native redis instaleed this extension will not work
         if (!class_exists('\Redis')) {
-            header('FPC-ERROR: PHP Redis Extension is not installed');
+            if ($this->debug) header('FPC-ERROR: PHP Redis Extension is not installed');
             return false;
         }
 
@@ -71,9 +74,13 @@ class FPC
             $config = @include __DIR__ . '/../../../../../app/etc/env.php';
         }
 
+        if (!$config && !empty($request['DOCUMENT_ROOT'])) {
+            $config = @include $request['DOCUMENT_ROOT'] . '/../app/etc/env.php';
+        }
+
         if (!$config) {
             // check include path
-            header('FPC-ERROR: Config not found');
+            if ($this->debug) header('FPC-ERROR: Config not found');
             return false;
         }
 
@@ -82,7 +89,7 @@ class FPC
             !isset($config['cache']['frontend']['page_cache']['backend_options']['server']) ||
             !isset($config['cache']['frontend']['page_cache']['backend_options']['port'])
         ) {
-            header('FPC-ERROR: Redis config is not set');
+            if ($this->debug) header('FPC-ERROR: Redis config is not set');
             return false;
         }
 
@@ -111,7 +118,8 @@ class FPC
 
                 $pipeline = $redisLoc->multi(\Redis::PIPELINE)->select((int) ($options['database'] ?? 0));
                 foreach ($cacheKeys as $key) {
-                    $pipeline->hget($prefix . strtoupper($key), 'd');
+                    // Magento before 2.4.9, and since then
+                    $pipeline->hget($prefix . $key, 'd')->get(($config['cache']['frontend']['page_cache']['id_prefix'] ?? '') . ':' . $key);
                 }
                 $found = array_filter(array_slice($pipeline->exec(), 1), 'is_string');
                 $page = $found ? reset($found) : false;
@@ -168,7 +176,7 @@ class FPC
     // https://github.com/magento/magento2/blob/ba89f12cb331ffe8c9b9cb952ef15eccf762329e/app/code/Magento/PageCache/etc/varnish6.vcl#L121
     // https://github.com/magento/magento2/blob/9544fb243d5848a497d4ea7b88e08609376ac39e/lib/internal/Magento/Framework/App/PageCache/Identifier.php
     /**
-     * The key of the page, as Magento makes it. New versions (2.4.8) keep the address and the sorted parameters apart, older ones the
+     * The key of the page, as Magento makes it. New versions (2.4.9) keep the address and the sorted parameters apart, older ones the
      * whole address. The parameters of an advertisement change nothing, so the page without them is good too.
      *
      * @return string[] the best one first
@@ -193,7 +201,20 @@ class FPC
             header('HASH-DATA: ' . json_encode($data[0]));
         }
 
-        return array_values(array_unique(array_map(fn ($one) => sha1(json_encode($one)), $data)));
+        // nginx says which store it is: every store has its own pages
+        $store = array_filter(['MAGE_RUN_TYPE' => $request['MAGE_RUN_TYPE'] ?? '', 'MAGE_RUN_CODE' => $request['MAGE_RUN_CODE'] ?? '']);
+        $prefix = '';
+        foreach ($store as $name => $value) {
+            $prefix .= "{$name}={$value}|";
+        }
+        $keys = [];
+        foreach ($data as $one) {
+            $keys[] = sha1(json_encode($one + $store)); // since 2.4.8 the store is also in what is hashed
+            $keys[] = sha1(json_encode($one));
+        }
+
+        // as Magento writes an ID
+        return array_values(array_unique(array_map(fn ($key) => preg_replace('/[^A-Z0-9_]/', '_', str_replace('.', '__', strtoupper($prefix . $key))), $keys)));
     }
 
     private function sortQuery(string $query): string
@@ -234,6 +255,19 @@ class FPC
      */
     public function uncompress($page)
     {
+        // Magento 2.4.9: an array of PHP with the page in "data"
+        if (str_starts_with($page, 'a:') || str_starts_with($page, "\x00\x00\x00\x02")) {
+            $isIgbinary = $page[0] !== 'a';
+            if ($isIgbinary && !function_exists('igbinary_unserialize')) {
+                return false;
+            }
+            $entry = $isIgbinary ? @igbinary_unserialize($page) : @unserialize($page, ['allowed_classes' => false]);
+            $page = is_array($entry) && is_string($entry['data'] ?? null) ? $entry['data'] : '';
+            if (str_starts_with($page, self::COMPRESSED)) {
+                return @gzuncompress(substr($page, strlen(self::COMPRESSED)));
+            }
+        }
+
         $arch = substr($page, 0, 2);
 
         if ($arch === 'gz' || $arch === 'zc') {

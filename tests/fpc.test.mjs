@@ -18,6 +18,9 @@ const REDIS = { host: process.env.REDIS_HOST || "127.0.0.1", port: Number(proces
 const PREFIX = `fpctest${process.pid}_`;
 const HOST = "shop.test";
 const PORT = 20000 + (process.pid % 4000) * 10;
+// what the PHP of the tests has
+const redisModule = process.env.PHP_REDIS ? ["-d", `extension=${process.env.PHP_REDIS}`] : [];
+const HAS_IGBINARY = execFileSync("php", ["-r", "echo (int) function_exists('igbinary_serialize');"]).toString() === "1";
 const redis = new Redis({ ...REDIS, lazyConnect: true });
 const folder = fs.mkdtempSync(path.join(os.tmpdir(), "fpc-"));
 const programs = [];
@@ -47,7 +50,7 @@ after(async () => {
     programs.forEach(one => one.kill("SIGKILL"));
     magento.close();
     magento.closeAllConnections();
-    const keys = await redis.keys(`zc:k:${PREFIX}*`);
+    const keys = [...await redis.keys(`zc:k:${PREFIX}*`), ...await redis.keys(`${PREFIX}:*`)];
     if (keys.length) await redis.del(...keys);
     redis.disconnect();
     fs.rmSync(folder, { recursive: true, force: true });
@@ -57,7 +60,7 @@ async function start(port, settings = {}) {
     const env = {
         ...process.env, REDIS_HOST: REDIS.host, REDIS_PORT: String(REDIS.port), REDIS_DB: "0", PREFIX, HTTPS: "false", DEBUG: "false",
         // Go asks Magento at this address; the name of the shop is in the header Host
-        HOST: VERSION === "go" ? `127.0.0.1:${PORT + 1}` : "", USE_CACHE: "false", ENABLE_PROFILE: "true", PORT: String(port), ...settings,
+        HOST: VERSION === "go" ? `127.0.0.1:${PORT + 1}` : "", USE_CACHE: "false", PORT: String(port), ...settings,
     };
     let command;
     if (VERSION === "php") {
@@ -70,10 +73,10 @@ async function start(port, settings = {}) {
         fs.writeFileSync(path.join(shop, "app/etc/env.php"), `<?php return ['cache' => ['frontend' => ['page_cache' => ['id_prefix' => '${PREFIX}',
             'backend_options' => ['server' => '${env.REDIS_HOST}', 'port' => '${env.REDIS_PORT}', 'database' => '${env.REDIS_DB}']]]]];`);
         fs.writeFileSync(path.join(shop, "pub/index.php"), `<?php
-            $_SERVER['REQUEST_SCHEME'] = 'http'; // nginx says it
+            $_SERVER['REQUEST_SCHEME'] = 'http'; // nginx says these
+            $_SERVER += array_filter(['MAGE_RUN_TYPE' => getenv('MAGE_RUN_TYPE'), 'MAGE_RUN_CODE' => getenv('MAGE_RUN_CODE')]);
             require __DIR__ . '/../app/code/Mage/FPC/FPC.php';
             echo 'Magento for nobody: ' . $_SERVER['REQUEST_METHOD'] . ' ' . $_SERVER['REQUEST_URI'];`);
-        const redisModule = process.env.PHP_REDIS ? ["-d", `extension=${process.env.PHP_REDIS}`] : [];
         command = ["php", [...redisModule, "-S", `127.0.0.1:${port}`, path.join(shop, "pub/index.php")], folder];
     } else if (VERSION === "node") {
         command = [process.execPath, [path.join(ROOT, "FPC.js")], folder];
@@ -106,14 +109,19 @@ function visit(url, { port = PORT, method = "GET", headers = {}, body } = {}) {
 }
 
 /** Saves a page as Magento does: a hash with the page in the field "d" */
-async function save(url, content, { vary, version = "new", isCompressed = false, page = {}, isHttps = false } = {}) {
+async function save(url, content, { vary, version = "new", isCompressed = false, page = {}, isHttps = false, format = "hash", store = {} } = {}) {
     // Go makes the address with HOST
     const host = VERSION === "go" ? `127.0.0.1:${PORT + 1}` : HOST;
-    const key = execFileSync("php", [path.join(ROOT, "tests/magento.php"), version, `http${isHttps ? "s" : ""}://${host}${url}`, ...(vary ? [vary] : [])]).toString();
+    const key = execFileSync("php", [path.join(ROOT, "tests/magento.php"), version, `http${isHttps ? "s" : ""}://${host}${url}`, ...(vary ? [vary] : [])], { env: { ...process.env, ...store } }).toString();
     // as json_encode() of PHP
     const json = JSON.stringify({ content, status_code: 200, headers: { "Content-Type": "text/html; charset=UTF-8", "X-Magento-Tags": "cat_p_1" }, context: {}, ...page }).replaceAll("/", "\\/");
+    if (format !== "hash") {
+        // Magento 2.4.9
+        await redis.set(`${PREFIX}:${key}`, execFileSync("php", [path.join(ROOT, "tests/magento.php"), format], { input: json, maxBuffer: 1e8 }));
+        return;
+    }
     const value = isCompressed ? Buffer.concat([Buffer.from("gz:\x1f\x8b", "latin1"), deflateSync(json)]) : json;
-    await redis.hset(`zc:k:${PREFIX}${key.toUpperCase()}`, "d", value);
+    await redis.hset(`zc:k:${PREFIX}${key}`, "d", value);
 }
 
 /** The page is not taken from the cache: PHP goes on with Magento, Node.js tells nginx to ask it (406), Go asks it */
@@ -137,12 +145,35 @@ test("a compressed page", async () => {
     assert.equal((await visit("/big.html")).text, "KEPT Ґ " + "a".repeat(100000));
 });
 
+for (const format of ["serialize", "igbinary"]) {
+    test(`the entries of Magento 2.4.9, ${format}`, { skip: format === "igbinary" && !HAS_IGBINARY && "the PHP extension igbinary is needed" }, async () => {
+        for (const [name, content] of [["tiny", "KEPT"], ["small", "KEPT Київ " + "a".repeat(300)], ["big", "KEPT Ґ " + Array.from({ length: 30000 }, (_, i) => i).join(" ")]]) {
+            await save(`/${format}-${name}.html`, content, { format });
+            const answer = await visit(`/${format}-${name}.html`);
+            assert.equal(answer.text, content, name);
+            assert.equal(answer.headers["x-magento-tags"], "cat_p_1");
+        }
+    });
+}
+
+test("one store of many has its own pages", async () => {
+    const store = { MAGE_RUN_TYPE: "store", MAGE_RUN_CODE: "uk.shop-1" };
+    await start(PORT + 4, store);
+    await save("/store.html", "KEPT for nobody");
+    assertFromMagento(await visit("/store.html", { port: PORT + 4 }));
+    for (const version of ["old", "new"]) {
+        await save(`/store-${version}.html`, `KEPT ${version}`, { store, version });
+        assert.equal((await visit(`/store-${version}.html`, { port: PORT + 4 })).text, `KEPT ${version}`);
+        assertFromMagento(await visit(`/store-${version}.html`));
+    }
+});
+
 test("a page that nobody has kept comes from Magento", async () => {
     assertFromMagento(await visit("/unknown.html"));
 });
 
 for (const version of ["new", "old"]) {
-    test(`the parameters are a part of the address, key of ${version === "new" ? "Magento 2.4.8" : "Magento 2.4.7"}`, async () => {
+    test(`the parameters are a part of the address, key of ${version === "new" ? "Magento 2.4.9" : "Magento 2.4.4 - 2.4.8"}`, async () => {
         const url = `/${version}-list.html`;
         await save(url, "KEPT first", { version });
         await save(`${url}?p=2&q=a+b%26c~`, "KEPT second", { version });
@@ -150,7 +181,7 @@ for (const version of ["new", "old"]) {
         assert.equal((await visit(`${url}?p=2&q=a+b%26c~`)).text, "KEPT second");
         assertFromMagento(await visit(`${url}?p=3`));
     });
-    test(`an advertisement gets the kept page, key of ${version === "new" ? "Magento 2.4.8" : "Magento 2.4.7"}`, async () => {
+    test(`an advertisement gets the kept page, key of ${version === "new" ? "Magento 2.4.9" : "Magento 2.4.4 - 2.4.8"}`, async () => {
         await save(`/${version}-sale.html`, "KEPT sale", { version });
         assert.equal((await visit(`/${version}-sale.html?utm_source=x&gclid=1`)).text, "KEPT sale");
     });
@@ -204,9 +235,9 @@ test("what is not for everybody is never answered from the cache", async () => {
 });
 
 test("a broken entry does not break the page", async () => {
-    for (const value of ["", "gz", "gz:\x1f\x8bnonsense", "{\"a\":1}", "[]", "{broken"]) {
+    for (const value of ["", "gz", "a:1:{s:4:\"data\";s:900:\"x", "\0\0\0\x02nonsense and more", "CACHE_COMPRESSIONx", "gz:\x1f\x8bnonsense", "{\"a\":1}", "[]", "{broken"]) {
         const own = execFileSync("php", [path.join(ROOT, "tests/magento.php"), "new", `http://${VERSION === "go" ? `127.0.0.1:${PORT + 1}` : HOST}/broken.html`]).toString();
-        await redis.hset(`zc:k:${PREFIX}${own.toUpperCase()}`, "d", Buffer.from(value, "latin1"));
+        await redis.hset(`zc:k:${PREFIX}${own}`, "d", Buffer.from(value, "latin1"));
         assertFromMagento(await visit("/broken.html"), JSON.stringify(value));
     }
 });
@@ -256,4 +287,12 @@ test("Go does not show the page of one customer to another", { skip: VERSION !==
     await visit("/guest.html", { port });
     await visit("/guest.html", { port });
     assert.equal(asked.length, 1);
+});
+
+test("Go shows the list of its memory only with a key of your own", { skip: VERSION !== "go" && "only Go has it" }, async () => {
+    await start(PORT + 5, { SECRET_KEY: "changeme" });
+    assert.equal((await visit("/cache/list?key=changeme", { port: PORT + 5 })).status, 401);
+    assert.equal((await visit("/cache/list", { port: PORT + 5 })).status, 401);
+    await start(PORT + 6, { SECRET_KEY: "mine" });
+    assert.equal((await visit("/cache/list?key=mine&format=json", { port: PORT + 6 })).status, 200);
 });

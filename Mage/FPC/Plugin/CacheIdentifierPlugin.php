@@ -35,7 +35,9 @@ class CacheIdentifierPlugin
      */
     public function afterGetValue(\Magento\Framework\App\PageCache\Identifier $identifier, $result)
     {
-        @header('M-Key: ' . $result);
+        if (!empty($_SERVER['FPC_DEBUG'] ?? getenv('FPC_DEBUG'))) {
+            @header('M-Key: ' . $result);
+        }
         return $result;
     }
 }

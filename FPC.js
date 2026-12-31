@@ -9,14 +9,16 @@ import crypto from "crypto";
 dotenv.config();
 
 const corePrefix = "zc:k:";
-const prefix = corePrefix + (process.env.PREFIX || 'b30_');
+const PREFIX = process.env.PREFIX || 'b30_';
+const prefix = corePrefix + PREFIX;
+// a program for one store of many: the same values as nginx gives to PHP
+const STORE = Object.fromEntries(["MAGE_RUN_TYPE", "MAGE_RUN_CODE"].filter(name => process.env[name]).map(name => [name, process.env[name]]));
 
 const redis = new Redis({
     host: process.env.REDIS_HOST || "127.0.0.1",
     port: parseInt(process.env.REDIS_PORT) || 6379,
     password: process.env.REDIS_PASSWORD || undefined,
     db: parseInt(process.env.REDIS_DB ?? 11),
-    keyPrefix: prefix // Magento Redis Prefix
 });
 
 // Config Options
@@ -57,7 +59,7 @@ const server = http.createServer(async (req, res) => {
         const cacheKey = cacheKeys[0];
         if (DEBUG) {
             res.setHeader("FPC-KEY", cacheKey);
-            console.log("KEY:" + prefix + cacheKey);
+            console.log("KEY:" + cacheKey);
         }
 
         // Try APCu like (NodeCache) First
@@ -166,7 +168,7 @@ function isCached(req) {
 // Parameters of advertisements, the same as in Magento\Framework\App\PageCache\Identifier
 const MARKETING = /&?(?:_branch_match_id|_bta_[a-z]+|_ga|_gl|_ke|_kx|campid|ceneo_cid|clickId|cof|customid|cx|dclid|dm_i|ef_id|epik|fbclid|gad_source|gbraid|gclid|gclsrc|gdf[a-z]+|hsa_[a-z]+|igshid|mc_[a-z]+|mk[a-z]{3}|msclkid|(?:mtm|matomo)_[a-z]+|pcrid|p(?:iwi)?k_[a-z]+|redirect(?:_log)?_mongo_id|s_kwcid|sb_referer_host|ScCid|siteurl|snrai_[a-z]+|srsltid|tduid|trk_[a-z]+|utm_[a-z]+|wbraid|zanpid)=[^&]+/g;
 
-// The keys of the page as Magento makes them, the best one first. New versions (2.4.8) keep the address and the sorted parameters
+// The keys of the page as Magento makes them, the best one first. New versions (2.4.9) keep the address and the sorted parameters
 // apart, older ones the whole address. The parameters of an advertisement change nothing, so the page without them is good too.
 function getCacheKeys(req) {
     const isHttps = req.headers["x-forwarded-proto"] === "https" || HTTPS;
@@ -175,11 +177,12 @@ function getCacheKeys(req) {
     const clean = url.replace(MARKETING, "");
     const [address, query = ""] = split(clean);
     const sorted = [sortQuery(split(url)[1] || ""), sortQuery(query)].filter(one => one !== null);
-    return [...new Set([
-        ...sorted.map(one => hashData([isHttps, address, one, vary])),
-        hashData([isHttps, clean, vary]),
-        hashData([isHttps, clean.replace(/\?$/, ""), vary]),
-    ])];
+    const data = [...sorted.map(one => [isHttps, address, one, vary]), [isHttps, clean, vary], [isHttps, clean.replace(/\?$/, ""), vary]];
+    if (!Object.keys(STORE).length) return [...new Set(data.map(hashData))];
+    // since 2.4.8 the store is also in what is hashed
+    const store = Object.entries(STORE).map(([name, value]) => `${name}=${value}|`).join("");
+    return [...new Set(data.flatMap(one => [hashData({ ...one, ...STORE }), hashData(one)]))]
+        .map(key => (store + key).toUpperCase().replaceAll(".", "__").replace(/[^A-Z0-9_]/g, "_"));
 }
 
 function split(url) {
@@ -242,7 +245,8 @@ async function getRedisValue(keys, field = "d") {
     try {
         // all with one request; as bytes, because a compressed page is no text
         const pipeline = redis.pipeline();
-        keys.forEach(key => pipeline.hgetBuffer(key, field));
+        // Magento before 2.4.9, and since then
+        keys.forEach(key => pipeline.hgetBuffer(prefix + key, field).getBuffer(`${PREFIX}:${key}`));
         const found = (await pipeline.exec()).map(([error, value]) => error ? null : value).find(Boolean);
         console.log("HGET:", Boolean(found));
         const page = found ? JSON.parse(await uncompress(found)) : null;
@@ -261,9 +265,27 @@ function getEnvBoolean(key, defaultValue) {
             : defaultValue;
 };
 
+// What Magento 2.4.9 writes before a compressed page
+const COMPRESSED = Buffer.from("CACHE_COMPRESSION");
+
+// Magento 2.4.9 keeps an array of PHP, made by serialize() or igbinary, with the page first in it: a:4:{s:4:"data";s:13:"...
+function takeData(page) {
+    const found = /^a:\d+:\{s:4:"data";s:(\d+):"/.exec(page.subarray(0, 60).toString("latin1"));
+    if (found) return page.subarray(found[0].length, found[0].length + Number(found[1]));
+    if (page.length > 16 && page.readUInt32BE(0) === 2 && page.subarray(6, 12).equals(Buffer.from("\x11\x04data", "latin1"))) {
+        const size = { 0x11: 1, 0x12: 2, 0x13: 4 }[page[12]];
+        if (size) return page.subarray(13 + size, 13 + size + page.readUIntBE(13, size));
+    }
+    return page;
+}
+
 // Magento writes "gz:" and two bytes more before what gzcompress() has made
 function uncompress(page) {
     return new Promise((resolve, reject) => {
+        page = takeData(page);
+        if (page.subarray(0, COMPRESSED.length).equals(COMPRESSED)) {
+            return unzip(page.subarray(COMPRESSED.length), (err, text) => err ? reject(err) : resolve(text.toString()));
+        }
         if (!/^(gz|zc)$/.test(page.subarray(0, 2).toString("latin1"))) {
             return resolve(page.toString());
         }

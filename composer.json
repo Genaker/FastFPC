@@ -12,10 +12,5 @@
         "psr-4": {
             "Mage\\FPC\\": "Mage/FPC"
         }
-    },
-    "scripts": {
-        "post-autoload-dump": [
-            "Mage\\FPC\\Composer::postDump"
-        ]
     }
 }
